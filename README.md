@@ -1,65 +1,181 @@
-# IPFS Cluster
+# Altocumulus
 
-[![Made by](https://img.shields.io/badge/By-IP%20Shipyard-000000.svg?style=flat-square)](https://ipshipyard.com)
-[![Main project](https://img.shields.io/badge/project-ipfs--cluster-ef5c43.svg?style=flat-square)](http://github.com/ipfs-cluster)
-[![Discord](https://img.shields.io/badge/forum-discuss.ipfs.io-f9a035.svg?style=flat-square)](https://discuss.ipfs.io/c/help/help-ipfs-cluster/24)
-[![Matrix channel](https://img.shields.io/badge/matrix-%23ipfs--cluster-3c8da0.svg?style=flat-square)](https://app.element.io/#/room/#ipfs-cluster:ipfs.io)
-[![pkg.go.dev](https://pkg.go.dev/badge/github.com/ipfs-cluster/ipfs-cluster)](https://pkg.go.dev/github.com/ipfs-cluster/ipfs-cluster)
-[![Go Report Card](https://goreportcard.com/badge/github.com/ipfs-cluster/ipfs-cluster)](https://goreportcard.com/report/github.com/ipfs-cluster/ipfs-cluster)
-[![codecov](https://codecov.io/gh/ipfs-cluster/ipfs-cluster/branch/master/graph/badge.svg)](https://codecov.io/gh/ipfs-cluster/ipfs-cluster)
+> A peer-to-peer, erasure-coded storage system built on top of IPFS
 
-> Pinset orchestration for IPFS
+Altocumulus stores files across a swarm of IPFS nodes and keeps them safe when
+peers fail. You choose how each file is protected:
 
-<p align="center">
-<img src="https://ipfscluster.io/cluster/png/IPFS_Cluster_color_no_text.png" alt="logo" width="300" height="300" />
-</p>
+- **Replication**: either complete copies of the file on several peers, or
+  copies of the file split into shards (sharding).
+- **Erasure coding (EC)**: Reed-Solomon coding with parameters (N, K). The file
+  is split into N data shards and K parity shards spread over different peers.
+  It survives the loss of up to K of those peers while using much less space
+  than full copies. Altocumulus uses the striped layout.
 
-[IPFS Cluster](https://ipfscluster.io) provides data orchestration across a swarm of IPFS daemons by allocating, replicating and tracking a global pinset distributed among multiple peers.
+When a peer disappears, Altocumulus **repairs** the lost data automatically on
+the remaining peers.
 
-There are 3 different applications:
+Altocumulus is a fork of [IPFS Cluster](https://ipfscluster.io). It keeps the
+same three programs and their names:
 
-* A cluster peer application: `ipfs-cluster-service`, to be run along with `kubo` (`go-ipfs`) as a sidecar.
-* A client CLI application: `ipfs-cluster-ctl`, which allows easily interacting with the peer's HTTP API.
-* An additional "follower" peer application: `ipfs-cluster-follow`, focused on simplifying the process of configuring and running follower peers.
+| Program                | Role                                                    |
+| ---------------------- | ------------------------------------------------------- |
+| `ipfs-cluster-service` | The peer. Runs next to one IPFS (kubo) daemon.          |
+| `ipfs-cluster-ctl`     | The command line client. Used to add and retrieve files. |
+| `ipfs-cluster-follow`  | Optional follower peer.                                 |
 
 ---
 
 ## Table of Contents
 
-- [Documentation](#documentation)
-- [News & Roadmap](#news--roadmap)
 - [Install](#install)
-- [Usage](#usage)
-- [Contribute](#contribute)
+- [Start a cluster](#start-a-cluster)
+- [Add a file](#add-a-file)
+- [Retrieve a file](#retrieve-a-file)
+- [Repair](#repair)
+- [Paper](#paper)
 - [License](#license)
 
-
-## Documentation
-
-Please visit https://ipfscluster.io/documentation/ to access user documentation, guides and any other resources, including detailed **download** and **usage** instructions.
-
-## News & Roadmap
-
-We regularly post project updates to https://ipfscluster.io/news/ .
-
-The most up-to-date *Roadmap* is available at https://ipfscluster.io/roadmap/ .
+---
 
 ## Install
 
-Instructions for different installation methods (including from source) are available at https://ipfscluster.io/download .
+You need Go 1.24 or newer and a running [kubo](https://github.com/ipfs/kubo) (IPFS) daemon on every peer.
 
-## Usage
+```sh
+git clone <your-altocumulus-repo-url>
+cd Altocumulus
+make install        # or: go build ./cmd/ipfs-cluster-service ./cmd/ipfs-cluster-ctl
+```
 
-Extensive usage information is provided at https://ipfscluster.io/documentation/ , including:
+## Start a cluster
 
-* [Docs for `ipfs-cluster-service`](https://ipfscluster.io/documentation/reference/service/)
-* [Docs for `ipfs-cluster-ctl`](https://ipfscluster.io/documentation/reference/ctl/)
-* [Docs for `ipfs-cluster-follow`](https://ipfscluster.io/documentation/reference/follow/)
+On every machine, start kubo, then initialise and start the peer:
 
-## Contribute
+```sh
+ipfs daemon &
+ipfs-cluster-service init
+ipfs-cluster-service daemon
+```
 
-PRs accepted. As part of the IPFS project, we have some [contribution guidelines](https://ipfscluster.io/support/#contribution-guidelines).
+To join an existing cluster, give the new peer the address of a running one:
+
+```sh
+ipfs-cluster-service daemon --bootstrap <multiaddress-of-an-existing-peer>
+```
+
+Check that the peers see each other:
+
+```sh
+ipfs-cluster-ctl peers ls
+```
+
+For a quick local test with 3 peers, use `docker-compose up`.
+
+## Add a file
+
+All files are added with `ipfs-cluster-ctl add`. Always give the file a
+**unique `--name`**: Altocumulus uses the name to find the file's pieces again
+when you retrieve it.
+
+### Replication: complete copies
+
+The whole file is stored on several peers. `--rmin` and `--rmax` set how many
+copies.
+
+```sh
+ipfs-cluster-ctl add --name myfile --rmin 3 --rmax 3 ./myfile.bin
+```
+
+### Replication: sharding
+
+Add `--shard` to split the file into shards. Each shard is replicated on
+several peers, so no single peer has to store the whole file.
+
+```sh
+ipfs-cluster-ctl add --name myfile --shard --shard-size 104857600 --rmin 3 --rmax 3 ./myfile.bin
+```
+
+### Erasure coding
+
+Add `--shard` and `--s_ec` (striped layout), then set the Reed-Solomon
+parameters with `--or` (N data shards) and `--par` (K parity shards).
+
+```sh
+# RS(4,2): 4 data shards + 2 parity shards, 1 MiB chunks
+ipfs-cluster-ctl add --name myfile --shard --s_ec --or 4 --par 2 --chunker size-1048576 ./myfile.bin
+```
+
+| Flag                     | Meaning                                                       |
+| ------------------------ | ------------------------------------------------------------- |
+| `--shard`                | Split the file into shards (required for sharding and for EC)  |
+| `--shard-size <bytes>`   | Maximum size of a shard                                       |
+| `--rmin`, `--rmax`       | Number of copies (replication)                                |
+| `--s_ec`                 | Erasure coding with the striped layout                        |
+| `--or N`                 | Number of data shards (N)                                     |
+| `--par K`                | Number of parity shards (K): the file survives losing K peers |
+| `--chunker size-<bytes>` | Chunk size in bytes (default `size-262144`)                   |
+
+With EC you need at least `N + K` peers in the cluster, so that every shard of
+a stripe lives on a different peer.
+
+`add` prints the CID of your file. Keep it: you need it to retrieve the file.
+
+## Retrieve a file
+
+### Replicated file (complete copies or sharding)
+
+Replicated files are normal IPFS content, so they are retrieved through IPFS:
+
+```sh
+ipfs get <CID>
+```
+
+### Erasure-coded file
+
+```sh
+ipfs-cluster-ctl get <CID>
+```
+
+The file is rebuilt and written to the current directory, in a file named
+after the CID. Altocumulus fetches the chunks of each stripe from the peers in
+parallel and only waits for the first N chunks to arrive, so slow or failed
+peers do not slow the download. If some of the data chunks are missing, they
+are rebuilt from the parity chunks and verified.
+
+Option:
+
+| Flag                | Meaning                                                           |
+| ------------------- | ----------------------------------------------------------------- |
+| `--interval <secs>` | How often the fastest peers are re-discovered. Default `1.0`.     |
+
+`get` prints some timings at the end (metadata time, download time,
+reconstruction time). `ipfs-cluster-ctl get` only works for files added with
+`--s_ec`.
+
+## Repair
+
+Peers send each other heartbeats. When a peer stops answering, the others
+detect it and automatically rebuild the data it held on the remaining peers:
+replicated data is copied again from surviving copies, and erasure-coded
+shards are reconstructed from the surviving shards. For erasure-coded files,
+Altocumulus uses **Apollo** (`Apollo.go`) to schedule the repair tasks.
+
+To turn automatic repair off, set `disable_repinning` to `true` in the peer
+configuration.
+
+The repair algorithms and their evaluation are described in the Altocumulus
+paper (see below).
+
+## Paper
+
+The design of Altocumulus, is explained in the
+Altocumulus paper: <https://hal.science/hal-05577974>.
+
+For everything inherited from IPFS Cluster (peers, pins, REST API,
+configuration), see <https://ipfscluster.io/documentation/>.
 
 ## License
 
-This library is dual-licensed under Apache 2.0 and MIT terms.
+Dual-licensed under Apache 2.0 and MIT, like the IPFS Cluster project it is
+based on. See `LICENSE-APACHE` and `LICENSE-MIT`.
